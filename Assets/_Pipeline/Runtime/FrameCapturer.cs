@@ -8,6 +8,7 @@ using UnityEngine;
 
 namespace GameTech
 {
+    [DefaultExecutionOrder(-30000)]
     public class FrameCapturer : MonoBehaviour
     {
         public int width = 1920, height = 1080, fps = 30, frames = 360, warmup = 20;
@@ -48,6 +49,7 @@ namespace GameTech
             frames = int.Parse(Arg("-gtFrames", "360"));
             warmup = int.Parse(Arg("-gtWarmup", "20"));
             png = Flag("-gtPng");
+            late = Flag("-gtLate");
             Time.captureFramerate = fps;            // fixed dt = 1/fps, independent of render speed
             QualitySettings.vSyncCount = 0;
             Application.targetFrameRate = -1;
@@ -62,8 +64,21 @@ namespace GameTech
             Debug.Log($"[gt] capture start {width}x{height} {fps} fps, {frames} frames, warmup {warmup}, out {outDir}");
         }
 
+        // -gtLate: old behaviour, capture in LateUpdate. Default (since 2026-12-04): capture at the start of the NEXT frame's
+        // Update, when every SkinnedMeshRenderer has been skinned for the frame. In LateUpdate, meshes with blend shapes
+        // (CC_Base_Body) still showed the previous frame's pose while boots/stockings showed the current one, so her feet
+        // came out of the boots when she walked.
+        bool late;
+        void Update()
+        {
+            if (late) return;
+            try { Step(); }
+            catch (Exception e) { Debug.LogError("[gt] capture failed: " + e); Finish(4); }
+        }
+
         void LateUpdate()
         {
+            if (!late) return;
             try { Step(); }
             catch (Exception e) { Debug.LogError("[gt] capture failed: " + e); Finish(4); }
         }
