@@ -82,6 +82,7 @@ Videos and write-ups: [x.com/vidar_0208](https://x.com/vidar_0208) and [vidar.ga
 | [Adaptive Probe Volumes vs Light Probe Groups](Assets/Techniques/adaptive-probe-volumes) | Unity's APV (per-pixel probe sampling) next to a Light Probe Group, same room and bake | |
 | [Recursive portals in URP](Assets/Techniques/recursive-portals) | Port of SebLague/Portals' camera code to URP: recursion and the oblique near plane | |
 | [Raymarched clouds in URP](Assets/Techniques/raymarched-clouds) | Port of SebLague/Clouds to a URP full-screen pass: Worley noise, view and light marching, measured frame times | |
+| [ReSTIR direct light: 1,000 bulbs on a tree](Assets/Techniques/restir-christmas-lights) | 1 random bulb vs RIS vs ReSTIR temporal reuse in a compute shader, analytic ray-traced room, error against a 1,000-ray reference | |
 
 Each folder has a README with the full write-up, the source project and its licence, and a preview frame.
 

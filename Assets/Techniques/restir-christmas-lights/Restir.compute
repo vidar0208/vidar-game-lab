@@ -1,0 +1,246 @@
+// 1,000 point lights on a tree, direct lighting with ONE shadow ray per pixel, three ways (Bitterli et al. 2020).
+// The room is analytic (planes, boxes, one cone) and ray traced right here, so shadow rays are exact (no Metal RT needed).
+//   KUniform : pick 1 light uniformly, estimate = f * Le * G * V * N.
+//   KRis     : RIS with 32 uniform candidates (weight = target / source pdf), keep 1 by weighted reservoir sampling,
+//              W = wsum / (M * target(y)); estimate = f * Le * G * V(y) * W.
+//   KTemporal: the same RIS reservoir, visibility reuse (W = 0 if y is shadowed), merged with last frame's reservoir at
+//              the same pixel (static camera; M capped at 20 x 32), target re-evaluated with this frame's light power.
+//   KSpatial : merge with _SpatialN (tested 5) random neighbours within 30 px (normal dot > 0.9, depth within 10%), biased 1/M combination,
+//              then shade with one shadow ray. Its output is next frame's "previous" reservoir.
+//   KRef     : every light with its own shadow ray (reference, stats only).
+// Target function = luminance of the unshadowed contribution, Lambert BRDF. Written from the paper.
+#define PI 3.14159265
+#pragma kernel KGBuf
+#pragma kernel KUniform
+#pragma kernel KRis
+#pragma kernel KTemporal
+#pragma kernel KSpatial
+#pragma kernel KRef
+#pragma kernel KErr
+
+struct Light { float4 pos; float4 col; };              // pos.w = radius of the bulb, col.rgb = power (radiant intensity)
+struct Res { int y; float wsum; float M; float W; };
+
+StructuredBuffer<Light> _Lights; int _NL;
+RWTexture2D<float4> _G0;   // pos.xyz, hit (1) / sky (0)
+RWTexture2D<float4> _G1;   // normal.xyz, view depth
+RWTexture2D<float4> _G2;   // albedo.rgb, unused
+RWTexture2D<float4> _G3;   // w = bulb index + 1 (0 = none)
+RWTexture2D<float4> _Out; RWTexture2D<float4> _RefOut;
+RWStructuredBuffer<Res> _Cur; RWStructuredBuffer<Res> _Prev; RWStructuredBuffer<Res> _SOut;
+int _W, _H, _OutY0, _Frame, _Cand, _UseTemporal; float4 _CamPos, _CamR, _CamU, _CamF; float _TanHalf, _Aspect, _Amb, _BulbGain; int _SpatialN;   // neighbours merged in KSpatial (video: 0, see notes)
+RWStructuredBuffer<float4> _Err;   // per 8x8 group: [2g] = squared luminance error rows 1-3 + reference luminance, [2g+1] = surface pixels + signed error rows 1-3
+
+// ---------- random ----------
+uint Pcg(uint v) { uint s = v * 747796405u + 2891336453u; uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
+float Rnd(inout uint s) { s = Pcg(s); return (s & 0x00FFFFFF) / 16777216.0; }
+
+// ---------- scene ----------
+static const float3 ConeApex = float3(0, 2.35, 1.2); static const float ConeBaseY = 0.36, ConeR = 0.82;
+static const int NB = 4;
+static const float3 BMin[NB] = { float3(-0.26, 0, 0.94), float3(-1.2, 0, 0.85), float3(0.78, 0, 0.62), float3(0.55, 0, 1.45) };
+static const float3 BMax[NB] = { float3(0.26, 0.36, 1.46), float3(-0.76, 0.32, 1.3), float3(1.24, 0.22, 1.06), float3(0.88, 0.42, 1.78) };
+static const float3 BCol[NB] = { float3(0.30, 0.10, 0.06), float3(0.55, 0.05, 0.05), float3(0.06, 0.14, 0.50), float3(0.60, 0.45, 0.12) };
+static const float WallZ = 2.4, WallX = 2.6;
+
+bool HitBox(float3 o, float3 d, float3 mn, float3 mx, float tmax, out float t, out float3 n)
+{
+    float3 inv = 1.0 / d; float3 t0 = (mn - o) * inv, t1 = (mx - o) * inv;
+    float3 a = min(t0, t1), b = max(t0, t1); float tn = max(max(a.x, a.y), a.z), tf = min(min(b.x, b.y), b.z);
+    t = tn; n = 0;
+    if (tn > tf || tf < 1e-4 || tn > tmax || tn < 1e-4) return false;
+    n = (tn == a.x) ? float3(-sign(d.x), 0, 0) : (tn == a.y) ? float3(0, -sign(d.y), 0) : float3(0, 0, -sign(d.z));
+    return true;
+}
+// solid cone: apex up, axis vertical, base disk at ConeBaseY
+bool HitCone(float3 o, float3 d, float tmax, out float t, out float3 n)
+{
+    float h = ConeApex.y - ConeBaseY, k = ConeR / h, k2 = k * k; t = tmax; n = 0; bool hit = false;
+    float3 co = o - ConeApex;
+    float A = d.x * d.x + d.z * d.z - k2 * d.y * d.y, B = 2 * (co.x * d.x + co.z * d.z - k2 * co.y * d.y), C = co.x * co.x + co.z * co.z - k2 * co.y * co.y;
+    float disc = B * B - 4 * A * C;
+    if (disc >= 0 && abs(A) > 1e-7)
+    {
+        float s = sqrt(disc); float r0 = (-B - s) / (2 * A), r1 = (-B + s) / (2 * A);
+        float lo = min(r0, r1), hi = max(r0, r1);
+        [unroll] for (int i = 0; i < 2; i++)
+        {
+            float tt = i == 0 ? lo : hi; float y = o.y + d.y * tt;
+            if (tt > 1e-4 && tt < t && y <= ConeApex.y && y >= ConeBaseY)
+            {
+                t = tt; float3 p = o + d * tt - ConeApex; float r = length(p.xz);
+                n = normalize(float3(p.x, r * k, p.z)); hit = true; break;
+            }
+        }
+    }
+    if (abs(d.y) > 1e-6)
+    {
+        float tb = (ConeBaseY - o.y) / d.y; float3 p = o + d * tb;
+        if (tb > 1e-4 && tb < t && length(p.xz - ConeApex.xz) <= ConeR) { t = tb; n = float3(0, -1, 0); hit = true; }
+    }
+    return hit;
+}
+bool Occluded(float3 o, float3 to)
+{
+    float3 d = to - o; float L = length(d); d /= L; float tmax = L - 0.02; float t; float3 n;
+    if (HitCone(o, d, tmax, t, n)) return true;
+    [unroll] for (int b = 0; b < NB; b++) if (HitBox(o, d, BMin[b], BMax[b], tmax, t, n)) return true;
+    return false;
+}
+float3 Plank(float3 p)
+{
+    float row = floor(p.x / 0.18); float off = frac(sin(row * 12.9898) * 43758.5);
+    float plank = floor(p.z / 1.1 + off); float v = frac(sin(row * 7.1 + plank * 3.7) * 9631.7);
+    float seam = step(0.97, frac(p.x / 0.18)) + step(0.995, frac(p.z / 1.1 + off));
+    return lerp(float3(0.34, 0.20, 0.11), float3(0.45, 0.29, 0.16), v) * (1 - 0.6 * saturate(seam));
+}
+void Trace(float3 o, float3 d, out float3 p, out float3 n, out float3 alb, out float3 em, out float hit)
+{
+    float t = 1e9; n = float3(0, 1, 0); alb = 0; em = 0; hit = 0; float tt; float3 nn;
+    if (d.y < 0) { tt = -o.y / d.y; if (tt < t) { t = tt; n = float3(0, 1, 0); alb = Plank(o + d * tt); hit = 1; } }
+    if (d.z > 0) { tt = (WallZ - o.z) / d.z; if (tt < t) { t = tt; n = float3(0, 0, -1); alb = float3(0.48, 0.45, 0.42); hit = 1; } }
+    if (d.x < 0) { tt = (-WallX - o.x) / d.x; if (tt < t) { t = tt; n = float3(1, 0, 0); alb = float3(0.42, 0.40, 0.38); hit = 1; } }
+    if (d.x > 0) { tt = (WallX - o.x) / d.x; if (tt < t) { t = tt; n = float3(-1, 0, 0); alb = float3(0.42, 0.40, 0.38); hit = 1; } }
+    if (HitCone(o, d, t, tt, nn)) { t = tt; n = nn; alb = float3(0.035, 0.11, 0.045); hit = 1; }
+    [unroll] for (int b = 0; b < NB; b++) if (HitBox(o, d, BMin[b], BMax[b], t, tt, nn)) { t = tt; n = nn; alb = BCol[b]; hit = 1; }
+    p = o + d * t;
+    // bulbs: only rays that pass near the tree can hit one
+    float3 oc = o - float3(ConeApex.x, 0, ConeApex.z); float b2 = dot(oc.xz, d.xz), c2 = dot(oc.xz, oc.xz) - (ConeR + 0.08) * (ConeR + 0.08), a2 = dot(d.xz, d.xz);
+    if (b2 * b2 - a2 * c2 > 0)
+    {
+        for (int i = 0; i < _NL; i++)
+        {
+            float3 q = _Lights[i].pos.xyz - o; float tc = dot(q, d); if (tc <= 0 || tc > t) continue;
+            float r = _Lights[i].pos.w; float d2 = dot(q, q) - tc * tc;
+            if (d2 < r * r) { t = tc; p = o + d * t; em = float3(i + 1, 0, 0); alb = 0; n = -d; hit = 2; }
+        }
+    }
+}
+
+[numthreads(8, 8, 1)]
+void KGBuf(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _W || (int)id.y >= _H) return;
+    float2 ndc = (float2(id.xy) + 0.5) / float2(_W, _H) * 2 - 1;
+    float3 d = normalize(_CamF.xyz + _CamR.xyz * ndc.x * _TanHalf * _Aspect + _CamU.xyz * ndc.y * _TanHalf);
+    float3 p, n, alb, em; float hit; Trace(_CamPos.xyz, d, p, n, alb, em, hit);
+    _G0[id.xy] = float4(p, hit); _G1[id.xy] = float4(n, dot(p - _CamPos.xyz, _CamF.xyz)); _G2[id.xy] = float4(alb, 0); _G3[id.xy] = float4(0, 0, 0, em.x);
+}
+
+// unshadowed contribution of light i at a surface point
+float3 Contrib(int i, float3 p, float3 n, float3 alb)
+{
+    float3 l = _Lights[i].pos.xyz - p; float d2 = max(dot(l, l), 0.0025); /* 5 cm falloff clamp (all methods + reference) */ float3 L = normalize(l);
+    return alb / PI * _Lights[i].col.rgb * saturate(dot(n, L)) / d2;
+}
+float Lum(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float3 Shade(int i, float3 p, float3 n, float3 alb, out bool vis)
+{
+    vis = !Occluded(p + n * 1e-3, _Lights[i].pos.xyz);
+    return vis ? Contrib(i, p, n, alb) : 0;
+}
+void Update(inout Res r, int y, float w, float m, inout uint s) { r.wsum += w; r.M += m; if (w > 0 && Rnd(s) * r.wsum < w) r.y = y; }
+Res Ris(float3 p, float3 n, float3 alb, int M, inout uint s)
+{
+    Res r; r.y = 0; r.wsum = 0; r.M = 0; r.W = 0;
+    for (int k = 0; k < M; k++)
+    {
+        int i = min((int)(Rnd(s) * _NL), _NL - 1);
+        float w = Lum(Contrib(i, p, n, alb)) * _NL;                // target / (1 / N)
+        Update(r, i, w, 1, s);
+    }
+    float pt = Lum(Contrib(r.y, p, n, alb)); r.W = pt > 0 ? r.wsum / (r.M * pt) : 0;
+    return r;
+}
+float3 Emit(uint2 id) { float b = _G3[id].w; return b > 0 ? _Lights[(int)b - 1].col.rgb * _BulbGain : 0; }
+void Write(uint2 id, float3 c) { float3 em = Emit(id); _Out[uint2(id.x, id.y + _OutY0)] = float4(c + em + _G2[id].rgb * _Amb, 1); }
+
+[numthreads(8, 8, 1)]
+void KUniform(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _W || (int)id.y >= _H) return;
+    float4 g0 = _G0[id.xy]; if (g0.w != 1) { Write(id.xy, 0); return; }
+    float3 p = g0.xyz, n = _G1[id.xy].xyz, alb = _G2[id.xy].rgb; uint s = (id.y * _W + id.x) * 9781u + _Frame * 6271u + 11u;
+    int i = min((int)(Rnd(s) * _NL), _NL - 1); bool v;
+    Write(id.xy, Shade(i, p, n, alb, v) * _NL);
+}
+[numthreads(8, 8, 1)]
+void KRis(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _W || (int)id.y >= _H) return;
+    float4 g0 = _G0[id.xy]; if (g0.w != 1) { Write(id.xy, 0); return; }
+    float3 p = g0.xyz, n = _G1[id.xy].xyz, alb = _G2[id.xy].rgb; uint s = (id.y * _W + id.x) * 9781u + _Frame * 6271u + 23u;
+    Res r = Ris(p, n, alb, _Cand, s); bool v;
+    Write(id.xy, Shade(r.y, p, n, alb, v) * r.W);
+}
+[numthreads(8, 8, 1)]
+void KTemporal(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _W || (int)id.y >= _H) return;
+    int pix = id.y * _W + id.x; Res r; r.y = 0; r.wsum = 0; r.M = 0; r.W = 0;
+    float4 g0 = _G0[id.xy]; if (g0.w != 1) { _Cur[pix] = r; return; }
+    float3 p = g0.xyz, n = _G1[id.xy].xyz, alb = _G2[id.xy].rgb; uint s = (id.y * _W + id.x) * 9781u + _Frame * 6271u + 37u;
+    r = Ris(p, n, alb, _Cand, s);
+    if (r.W > 0 && Occluded(p + n * 1e-3, _Lights[r.y].pos.xyz)) { r.W = 0; r.wsum = 0; }     // visibility reuse
+    if (_UseTemporal > 0)
+    {
+        Res q = _Prev[pix]; q.M = min(q.M, 20.0 * _Cand);
+        Res t; t.y = r.y; t.wsum = 0; t.M = 0; t.W = 0;
+        Update(t, r.y, Lum(Contrib(r.y, p, n, alb)) * r.W * r.M, r.M, s);
+        if (q.M > 0) Update(t, q.y, Lum(Contrib(q.y, p, n, alb)) * q.W * q.M, q.M, s);
+        float pt = Lum(Contrib(t.y, p, n, alb)); t.W = pt > 0 ? t.wsum / (t.M * pt) : 0;
+        r = t;
+    }
+    _Cur[pix] = r;
+}
+[numthreads(8, 8, 1)]
+void KSpatial(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _W || (int)id.y >= _H) return;
+    int pix = id.y * _W + id.x; float4 g0 = _G0[id.xy];
+    Res own = _Cur[pix];
+    if (g0.w != 1) { _SOut[pix] = own; Write(id.xy, 0); return; }
+    float3 p = g0.xyz, n = _G1[id.xy].xyz, alb = _G2[id.xy].rgb; float dep = _G1[id.xy].w; uint s = (id.y * _W + id.x) * 9781u + _Frame * 6271u + 51u;
+    Res t; t.y = own.y; t.wsum = 0; t.M = 0; t.W = 0;
+    Update(t, own.y, Lum(Contrib(own.y, p, n, alb)) * own.W * own.M, own.M, s);
+    for (int k = 0; k < _SpatialN; k++)
+    {
+        float a = Rnd(s) * 6.2831853, rr = 30 * sqrt(Rnd(s));
+        int2 q = int2(id.xy) + int2(round(cos(a) * rr), round(sin(a) * rr));
+        if (q.x < 0 || q.y < 0 || q.x >= _W || q.y >= _H) continue;
+        if (_G0[q].w != 1 || dot(_G1[q].xyz, n) < 0.9 || abs(_G1[q].w - dep) > 0.1 * dep) continue;
+        Res o = _Cur[q.y * _W + q.x];
+        Update(t, o.y, Lum(Contrib(o.y, p, n, alb)) * o.W * o.M, o.M, s);
+    }
+    float pt = Lum(Contrib(t.y, p, n, alb)); t.W = pt > 0 ? t.wsum / (t.M * pt) : 0;
+    _SOut[pix] = t; bool v;
+    Write(id.xy, Shade(t.y, p, n, alb, v) * t.W);
+}
+[numthreads(8, 8, 1)]
+void KRef(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _W || (int)id.y >= _H) return;
+    float4 g0 = _G0[id.xy]; float3 c = 0;
+    if (g0.w == 1)
+    {
+        float3 p = g0.xyz, n = _G1[id.xy].xyz, alb = _G2[id.xy].rgb; bool v;
+        for (int i = 0; i < _NL; i++) c += Shade(i, p, n, alb, v);
+    }
+    _RefOut[id.xy] = float4(c + Emit(id.xy) + _G2[id.xy].rgb * _Amb, 1);
+}
+
+groupshared float4 gsE[64]; groupshared float4 gsN[64];
+[numthreads(8, 8, 1)]
+void KErr(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
+{
+    float4 e = 0; float4 n = 0;
+    if ((int)id.x < _W && (int)id.y < _H && _G0[id.xy].w == 1)
+    {
+        float r = Lum(_RefOut[id.xy].rgb);
+        float a = Lum(_Out[uint2(id.x, id.y + 2 * _H)].rgb) - r, b = Lum(_Out[uint2(id.x, id.y + _H)].rgb) - r, c = Lum(_Out[id.xy].rgb) - r;
+        e = float4(a * a, b * b, c * c, r); n = float4(1, a, b, c);
+    }
+    gsE[gi] = e; gsN[gi] = n; GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint st = 32; st > 0; st >>= 1) { if (gi < st) { gsE[gi] += gsE[gi + st]; gsN[gi] += gsN[gi + st]; } GroupMemoryBarrierWithGroupSync(); }
+    if (gi == 0) { uint g = gid.y * ((_W + 7) / 8) + gid.x; _Err[2 * g] = gsE[0]; _Err[2 * g + 1] = gsN[0]; }
+}
